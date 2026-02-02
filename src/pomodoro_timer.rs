@@ -4,7 +4,7 @@ use iced::{
     Background, Border, Color, Element, Length, Subscription, Theme, time,
     widget::{Column, button, container, row, text, text_input, tooltip},
 };
-use rodio::{Sink, Source};
+use rodio::{OutputStreamHandle, Source};
 use std::{
     sync::mpsc::{self, Sender},
     thread,
@@ -51,14 +51,14 @@ impl PomodoroTimer {
     pub fn new() -> PomodoroTimer {
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let (_stream, stream_handle) = rodio::OutputStream::try_default().unwrap();
-            let sink = rodio::Sink::try_new(&stream_handle).unwrap();
+            // Try to initialize audio, exit thread gracefully if unavailable
+            let Ok((_stream, stream_handle)) = rodio::OutputStream::try_default() else {
+                eprintln!("Warning: Audio device not available, audio disabled");
+                return;
+            };
 
-            loop {
-                if let Ok(command) = receiver.try_recv() {
-                    process_audio_command(command, &sink);
-                }
-                thread::sleep(std::time::Duration::from_millis(100));
+            while let Ok(command) = receiver.recv() {
+                process_audio_command(command, &stream_handle);
             }
         });
 
@@ -92,7 +92,10 @@ impl PomodoroTimer {
         // Determine current period type and color
         let (period_text, period_color) = if self.is_work_period {
             ("🍅 Work Time", [1.0, 0.42, 0.42]) // Tomato red
-        } else if self.work_periods % self.settings.long_break_every == 0 {
+        } else if self
+            .work_periods
+            .is_multiple_of(self.settings.long_break_every)
+        {
             ("☕ Long Break", [0.58, 0.88, 0.83]) // Teal
         } else {
             ("☕ Short Break", [0.31, 0.80, 0.77]) // Light blue
@@ -297,8 +300,11 @@ impl PomodoroTimer {
     pub fn update(&mut self, message: Message) {
         match message {
             Message::Tick(now) => {
-                if self.is_running && self.time_left > 0 {
-                    self.time_left = (self.end_time.unwrap() - now).as_secs() as u32;
+                if self.is_running
+                    && self.time_left > 0
+                    && let Some(end) = self.end_time
+                {
+                    self.time_left = end.saturating_duration_since(now).as_secs() as u32;
                 }
                 if self.time_left == 0 {
                     self.started = false;
@@ -312,37 +318,31 @@ impl PomodoroTimer {
 
                     self.time_left = if self.is_work_period {
                         self.settings.work_seconds
-                    } else if self.work_periods % self.settings.long_break_every == 0 {
+                    } else if self
+                        .work_periods
+                        .is_multiple_of(self.settings.long_break_every)
+                    {
                         self.settings.long_break_seconds
                     } else {
                         self.settings.short_break_seconds
                     };
                     self.is_running = false;
 
-                    if let Err(err) = rodio::OutputStream::try_default() {
-                        println!("Error initializing sound: {}", err);
-                    } else {
-                        self.audio_sender
-                            .send(AudioCommand::Alarm)
-                            .expect("Could not send audio command");
-                    }
+                    // Send alarm command, ignore if channel is closed
+                    let _ = self.audio_sender.send(AudioCommand::Alarm);
                 }
             }
             Message::StartStop => {
                 self.is_running = !self.is_running;
                 if self.is_running {
-                    self.audio_sender
-                        .send(AudioCommand::Stop)
-                        .expect("Could not send stop command");
+                    let _ = self.audio_sender.send(AudioCommand::Stop);
                     self.started = true;
                     self.end_time =
                         Some(Instant::now() + Duration::from_secs(self.time_left as u64));
                 }
             }
             Message::Reset => {
-                self.audio_sender
-                    .send(AudioCommand::Stop)
-                    .expect("Could not send stop command");
+                let _ = self.audio_sender.send(AudioCommand::Stop);
                 self.is_running = false;
                 self.is_work_period = true;
                 self.time_left = self.settings.work_seconds;
@@ -383,9 +383,7 @@ impl PomodoroTimer {
                     crate::db::save_settings(self.settings);
                     self.settings_error = None;
 
-                    self.audio_sender
-                        .send(AudioCommand::Stop)
-                        .expect("Could not send stop command");
+                    let _ = self.audio_sender.send(AudioCommand::Stop);
                     self.is_running = false;
                     self.is_work_period = true;
                     self.time_left = self.settings.work_seconds;
@@ -435,30 +433,28 @@ fn transparent_button_style(_theme: &Theme, status: button::Status) -> button::S
     }
 }
 
-fn process_audio_command(command: AudioCommand, sink: &Sink) {
+fn process_audio_command(command: AudioCommand, stream_handle: &OutputStreamHandle) {
     match command {
         AudioCommand::Alarm => {
-            let (_stream, stream_handle) = rodio::OutputStream::try_default().unwrap();
-            let source = rodio::source::SineWave::new(240.0)
-                .take_duration(Duration::from_millis(500))
-                .amplify(0.20);
-            stream_handle.play_raw(source.convert_samples()).unwrap();
-            std::thread::sleep(Duration::from_secs(1));
+            // Play alarm sequence, silently fail if audio unavailable
+            let frequencies = [240.0, 340.0, 440.0];
+            let pauses = [1000, 1000, 3000];
 
-            let source = rodio::source::SineWave::new(340.0)
-                .take_duration(Duration::from_millis(500))
-                .amplify(0.20);
-            stream_handle.play_raw(source.convert_samples()).unwrap();
-            std::thread::sleep(Duration::from_secs(1));
+            for (&freq, &pause) in frequencies.iter().zip(pauses.iter()) {
+                let source = rodio::source::SineWave::new(freq)
+                    .take_duration(Duration::from_millis(500))
+                    .amplify(0.20);
 
-            let source = rodio::source::SineWave::new(440.0)
-                .take_duration(Duration::from_millis(500))
-                .amplify(0.20);
-            stream_handle.play_raw(source.convert_samples()).unwrap();
-            std::thread::sleep(Duration::from_secs(3));
+                if stream_handle.play_raw(source.convert_samples()).is_err() {
+                    eprintln!("Warning: Failed to play audio");
+                    return;
+                }
+
+                std::thread::sleep(Duration::from_millis(pause));
+            }
         }
         AudioCommand::Stop => {
-            sink.stop();
+            // No-op: we use play_raw which doesn't need explicit stop
         }
     }
 }

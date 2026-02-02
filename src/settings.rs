@@ -67,3 +67,92 @@ impl SettingsDraft {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_settings_default_values_correct() {
+        let settings = Settings::default();
+        assert_eq!(settings.work_seconds, crate::WORK_LENGTH);
+        assert_eq!(settings.short_break_seconds, crate::BREAK_LENGTH);
+        assert_eq!(settings.long_break_seconds, crate::LONG_BREAK_LENGTH);
+        assert_eq!(
+            settings.long_break_every,
+            Settings::DEFAULT_LONG_BREAK_EVERY
+        );
+    }
+
+    #[test]
+    fn test_settings_draft_parse_valid_input_returns_settings() {
+        let draft = SettingsDraft {
+            work_minutes: "25".to_string(),
+            short_break_minutes: "5".to_string(),
+            long_break_minutes: "15".to_string(),
+            long_break_every: "4".to_string(),
+        };
+
+        let settings = draft.parse().expect("Should parse valid input");
+        assert_eq!(settings.work_seconds, 1500);
+        assert_eq!(settings.short_break_seconds, 300);
+        assert_eq!(settings.long_break_seconds, 900);
+        assert_eq!(settings.long_break_every, 4);
+    }
+
+    #[test]
+    fn test_settings_draft_parse_zero_value_returns_none() {
+        let draft = SettingsDraft {
+            work_minutes: "0".to_string(),
+            short_break_minutes: "5".to_string(),
+            long_break_minutes: "15".to_string(),
+            long_break_every: "4".to_string(),
+        };
+        assert!(draft.parse().is_none());
+
+        let draft = SettingsDraft {
+            work_minutes: "25".to_string(),
+            short_break_minutes: "0".to_string(),
+            long_break_minutes: "15".to_string(),
+            long_break_every: "4".to_string(),
+        };
+        assert!(draft.parse().is_none());
+    }
+
+    #[test]
+    fn test_settings_draft_parse_invalid_string_returns_none() {
+        let draft = SettingsDraft {
+            work_minutes: "abc".to_string(),
+            short_break_minutes: "5".to_string(),
+            long_break_minutes: "15".to_string(),
+            long_break_every: "4".to_string(),
+        };
+        assert!(draft.parse().is_none());
+
+        let draft = SettingsDraft {
+            work_minutes: "".to_string(),
+            short_break_minutes: "5".to_string(),
+            long_break_minutes: "15".to_string(),
+            long_break_every: "4".to_string(),
+        };
+        assert!(draft.parse().is_none());
+    }
+
+    #[test]
+    fn test_settings_draft_from_settings_roundtrip() {
+        let original = Settings {
+            work_seconds: 1800,
+            short_break_seconds: 600,
+            long_break_seconds: 1200,
+            long_break_every: 3,
+        };
+
+        let draft = SettingsDraft::from_settings(original);
+        let parsed = draft.parse().expect("Should parse back");
+
+        assert_eq!(parsed.work_seconds, original.work_seconds);
+        assert_eq!(parsed.short_break_seconds, original.short_break_seconds);
+        assert_eq!(parsed.long_break_seconds, original.long_break_seconds);
+        assert_eq!(parsed.long_break_every, original.long_break_every);
+    }
+}
